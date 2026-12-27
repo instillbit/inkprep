@@ -1,0 +1,781 @@
+# UPSC & State PCS Practice App — Complete Android Blueprint (`ANDROID_APP_SPEC.md`)
+
+> **Instructions for AI Studio / Coding Agent:** Build a complete, production-ready native Android application in **Kotlin + Jetpack Compose + Firebase** strictly following every architectural, visual, data, and behavioral specification in this single document. Do not invent placeholder UIs, do not substitute Material default cards for the custom Comicsy components, and do not run full-collection Firestore reads.
+
+---
+
+## 1. Product Scope & Tech Stack
+
+### Core Capabilities (Phase 1 — Build Now)
+1. **Shared Firebase Backend:** Single Firestore database + Firebase Auth shared with a future Next.js/Vercel web app.
+2. **Topic & Subtopic Browsing:** Browse Subjects -> Topics (UPSC Civil Services & State PCS) backed by a pre-aggregated taxonomy collection (~15 reads total).
+3. **Chunked Practice Engine:** Fetch questions in paginated chunks of **10 or 15** (user-configurable) using Firestore cursors (`startAfter`), mark answers, bookmark, flag for review, and evaluate the entire set locally with UPSC negative marking (`+2.0 / -0.66`) and full explanations.
+4. **PYQ Mode:** Dedicated filter flow for Previous Year Questions (`isPyq == true`) by Exam Section, Year, and Paper.
+5. **Minimal Comicsy UI & 3 Themes:** Crisp monochrome ink-on-paper design with semantic splashes of **Blue, Green, and Red**, supporting live switching between **Light**, **Beige**, and **Dark** themes.
+6. **Future-Ready Navigation Shell:** Bottom navigation bar (`Explore`, `PYQs`, `Gen AI` [initially inactive], `Saved`) and top-right `Profile` button. Designed for 1:1 mobile-viewport parity with the upcoming Vercel web app.
+
+### Tech Stack
+- **Language / UI:** Kotlin `2.0+`, Jetpack Compose (Material 3 base, custom Comicsy tokens), Min SDK `26`, Target/Compile SDK `35`.
+- **Navigation:** `androidx.navigation:navigation-compose`
+- **Backend:** Firebase BOM (`firebase-auth-ktx`, `firebase-firestore-ktx`) with offline persistence enabled.
+- **Local Storage:** `androidx.datastore:datastore-preferences` (theme mode, chunk size, negative marking toggle).
+- **Images:** `io.coil-kt:coil-compose` (for questions where `hasImage == true`).
+- **Architecture:** Clean MVVM (`ui/` -> `viewmodel/` -> `data/repository/`) with a lightweight manual `AppContainer` singleton in `PrepApplication`.
+
+### Project Structure
+```text
+app/src/main/java/com/yourapp/upscprep/
+├── MainActivity.kt
+├── PrepApplication.kt
+├── core/
+│   ├── FeatureFlags.kt
+│   └── theme/
+│       ├── ThemeMode.kt
+│       ├── ComicColors.kt
+│       ├── ComicTypography.kt
+│       └── ComicTheme.kt
+├── data/
+│   ├── model/Models.kt
+│   ├── local/PreferencesManager.kt
+│   └── repository/
+│       ├── AuthRepository.kt
+│       └── QuestionRepository.kt
+└── ui/
+    ├── components/
+    │   ├── ComicCard.kt
+    │   ├── ComicButton.kt
+    │   ├── ComicBadge.kt
+    │   ├── ComicOptionTile.kt
+    │   └── ComicChrome.kt
+    ├── navigation/AppNavGraph.kt
+    └── screens/
+        ├── explore/ExploreScreen.kt
+        ├── pyq/PyqScreen.kt
+        ├── practice/
+        │   ├── PracticeViewModel.kt
+        │   ├── PracticeScreen.kt
+        │   └── EvaluationSummaryView.kt
+        ├── saved/SavedScreen.kt
+        └── profile/ProfileScreen.kt
+```
+
+---
+
+## 2. Firebase Setup & 109 MB JSON Ingestion (Run Before Coding)
+
+### 2.1 Firestore Collections
+| Collection / Path | Purpose | Read Pattern |
+|---|---|---|
+| `questions/{id}` | Cleaned MCQ documents + `randBucket` (0–999) | Paginated chunks of 10 or 15 via cursor (`startAfter`) |
+| `taxonomy_subjects/{subjectSlug}` | 1 doc per subject holding its `topics[]` array & counts | Loaded once on app start & cached in memory (~15 reads) |
+| `metadata/app_stats` | Single doc: `totalQuestions`, `sections[]`, `papers[]`, `examYears[]` | 1 read on app start |
+| `users/{uid}` | Profile metadata & preferences backup | Per signed-in user |
+| `users/{uid}/attempts/{attemptId}` | Completed 10/15 chunk scorecards | 1 write per evaluation |
+| `users/{uid}/bookmarks/{questionId}` | Saved questions & mistake flags (`type: "bookmark" \| "mistake"`) | Loaded in `SavedScreen` |
+
+### 2.2 Security Rules (`firestore.rules`)
+```javascript
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /questions/{questionId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /taxonomy_subjects/{subjectSlug} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /metadata/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+      match /{subcollection=**} {
+        allow read, write: if request.auth != null && request.auth.uid == userId;
+      }
+    }
+  }
+}
+```
+
+### 2.3 Composite Indexes (`firestore.indexes.json`)
+```json
+{
+  "indexes": [
+    {
+      "collectionGroup": "questions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "subjectSlug", "order": "ASCENDING" },
+        { "fieldPath": "topicSlug", "order": "ASCENDING" },
+        { "fieldPath": "questionIndex", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "questions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "section", "order": "ASCENDING" },
+        { "fieldPath": "isPyq", "order": "ASCENDING" },
+        { "fieldPath": "examYear", "order": "DESCENDING" },
+        { "fieldPath": "questionIndex", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "questions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "subjectSlug", "order": "ASCENDING" },
+        { "fieldPath": "topicSlug", "order": "ASCENDING" },
+        { "fieldPath": "randBucket", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "questions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "metaTags", "arrayConfig": "CONTAINS" },
+        { "fieldPath": "randBucket", "order": "ASCENDING" }
+      ]
+    }
+  ]
+}
+```
+
+### 2.4 Streaming Upload Script (`upload_questions.js`)
+Strips crawler bloat (`sourceUrl`, `canonicalUrl`, `pageTitle`, `pageDescription`, `alternateUrls`, `crawledAt`, `lastmod`, `filePath`, `sourceKey`) to cut storage & bandwidth by ~40%, builds `taxonomy_subjects` automatically, and checkpoints progress so interrupted runs resume cleanly.
+
+> **Quota Note:** A 109 MB JSON holds ~45k–55k questions. Blaze plan costs ~$0.09 one-time for the upload while keeping daily free allowances. On Spark free tier (20k writes/day limit), run with `--limit=18000` once per day until complete.
+
+```bash
+npm init -y
+npm install firebase-admin stream-json
+node upload_questions.js ./questions.json
+# Or for Spark daily cap:
+node upload_questions.js ./questions.json --limit=18000
+```
+
+```javascript
+const fs = require('fs');
+const admin = require('firebase-admin');
+const { parser } = require('stream-json');
+const { streamArray } = require('stream-json/streamers/StreamArray');
+
+const serviceAccount = require('./serviceAccountKey.json');
+admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+const db = admin.firestore();
+
+const inputPath = process.argv[2];
+const limitArg = process.argv.find(a => a.startsWith('--limit='));
+const MAX_WRITES = limitArg ? parseInt(limitArg.split('=')[1], 10) : Infinity;
+const CHECKPOINT_FILE = './upload_checkpoint.json';
+
+if (!inputPath) {
+  console.error('Usage: node upload_questions.js <path-to-json> [--limit=18000]');
+  process.exit(1);
+}
+
+let checkpoint = { uploadedCount: 0, subjects: {}, sections: {}, papers: {}, examYears: {} };
+if (fs.existsSync(CHECKPOINT_FILE)) {
+  checkpoint = JSON.parse(fs.readFileSync(CHECKPOINT_FILE, 'utf8'));
+  console.log(`Resuming from index ${checkpoint.uploadedCount}...`);
+}
+
+function cleanQuestion(raw) {
+  const letterToIdx = { A: 0, B: 1, C: 2, D: 3 };
+  const resolvedIndex = typeof raw.answerIndex === 'number' && raw.answerIndex >= 0
+    ? raw.answerIndex
+    : (letterToIdx[(raw.answerLetter || '').toUpperCase()] ?? -1);
+
+  return {
+    id: raw.id,
+    question: raw.question || '',
+    options: Array.isArray(raw.options) ? raw.options : [],
+    answer: raw.answer || '',
+    answerIndex: resolvedIndex,
+    answerLetter: raw.answerLetter || '',
+    explanation: raw.explanation || '',
+    subjectSlug: raw.subjectSlug || 'general',
+    subjectName: raw.subjectName || 'General',
+    topicSlug: raw.topicSlug || 'misc',
+    topicName: raw.topicName || 'Miscellaneous',
+    section: (raw.section || 'upsc').toLowerCase(),
+    isPyq: Boolean(raw.isPyq),
+    examYear: raw.examYear || null,
+    paper: raw.paper || null,
+    questionFormat: raw.questionFormat || 'single-correct',
+    hasExplanation: Boolean(raw.hasExplanation && raw.explanation),
+    hasImage: Boolean(raw.hasImage && raw.imageUrl),
+    imageUrl: raw.imageUrl || null,
+    metaTags: Array.isArray(raw.metaTags) ? raw.metaTags.slice(0, 12) : [],
+    questionIndex: typeof raw.questionIndex === 'number' ? raw.questionIndex : 0,
+    wordCount: raw.wordCount || 0,
+    randBucket: Math.floor(Math.random() * 1000)
+  };
+}
+
+function trackTaxonomy(q) {
+  const s = q.subjectSlug;
+  if (!checkpoint.subjects[s]) {
+    checkpoint.subjects[s] = {
+      subjectSlug: s,
+      subjectName: q.subjectName,
+      sections: {},
+      totalQuestions: 0,
+      pyqCount: 0,
+      topics: {}
+    };
+  }
+  const subj = checkpoint.subjects[s];
+  subj.totalQuestions += 1;
+  subj.sections[q.section] = true;
+  if (q.isPyq) subj.pyqCount += 1;
+
+  const t = q.topicSlug;
+  if (!subj.topics[t]) {
+    subj.topics[t] = { topicSlug: t, topicName: q.topicName, questionCount: 0, pyqCount: 0 };
+  }
+  subj.topics[t].questionCount += 1;
+  if (q.isPyq) subj.topics[t].pyqCount += 1;
+
+  checkpoint.sections[q.section] = (checkpoint.sections[q.section] || 0) + 1;
+  if (q.paper) checkpoint.papers[q.paper] = true;
+  if (q.examYear) checkpoint.examYears[q.examYear] = true;
+}
+
+async function run() {
+  const bulkWriter = db.bulkWriter();
+  bulkWriter.onWriteError((err) => err.failedAttempts < 3);
+
+  let seen = 0;
+  let writtenThisRun = 0;
+  const startOffset = checkpoint.uploadedCount;
+
+  const pipeline = fs.createReadStream(inputPath).pipe(parser()).pipe(streamArray());
+  for await (const { value } of pipeline) {
+    seen++;
+    if (seen <= startOffset) continue;
+    if (writtenThisRun >= MAX_WRITES) break;
+
+    const doc = cleanQuestion(value);
+    if (!doc.id) continue;
+
+    trackTaxonomy(doc);
+    bulkWriter.set(db.collection('questions').doc(doc.id), doc);
+    writtenThisRun++;
+    checkpoint.uploadedCount = seen;
+
+    if (writtenThisRun % 1000 === 0) {
+      console.log(`Queued ${writtenThisRun} (total: ${seen})...`);
+      fs.writeFileSync(CHECKPOINT_FILE, JSON.stringify(checkpoint));
+    }
+  }
+
+  for (const subj of Object.values(checkpoint.subjects)) {
+    const topicList = Object.values(subj.topics).sort((a, b) => a.topicName.localeCompare(b.topicName));
+    bulkWriter.set(db.collection('taxonomy_subjects').doc(subj.subjectSlug), {
+      subjectSlug: subj.subjectSlug,
+      subjectName: subj.subjectName,
+      sections: Object.keys(subj.sections),
+      totalQuestions: subj.totalQuestions,
+      pyqCount: subj.pyqCount,
+      topicCount: topicList.length,
+      topics: topicList
+    });
+  }
+
+  bulkWriter.set(db.collection('metadata').doc('app_stats'), {
+    totalQuestions: checkpoint.uploadedCount,
+    sections: Object.keys(checkpoint.sections),
+    papers: Object.keys(checkpoint.papers).sort(),
+    examYears: Object.keys(checkpoint.examYears).map(Number).sort((a, b) => b - a),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+  });
+
+  await bulkWriter.close();
+  fs.writeFileSync(CHECKPOINT_FILE, JSON.stringify(checkpoint));
+  console.log(`Done! Written this run: ${writtenThisRun}. Total uploaded: ${checkpoint.uploadedCount}.`);
+}
+
+run().catch(console.error);
+```
+*(If your file is NDJSON—one JSON object per line instead of a JSON array—replace `stream-json` with Node's `readline`.)*
+
+---
+
+## 3. Minimal Comicsy Design System (Light, Beige, Dark)
+
+### 3.1 Visual Rules
+- **90% Monochrome Ink-on-Paper:** Crisp `1.5.dp` solid borders, `10.dp` panel corner radius, and flat **`3.dp` bottom-right hard offset shadows**. Zero blur shadows, zero glassmorphism, zero gradients.
+- **10% Semantic Ink Splashes:** Color appears ONLY to carry meaning:
+  - **Blue Splash:** Selected MCQ option, active nav tab pill, progress bar fill, `SOON` stamp, primary CTA.
+  - **Green Splash:** Correct answer, high accuracy stamp (`SOLID!`), positive marks.
+  - **Red Splash:** Wrong answer, `PYQ` year stamp, negative marks, mistakes tab/badges.
+- **Tactile Comic Press Physics:** Tapping any `ComicCard` or `ComicButton` translates it `(1.5.dp, 1.5.dp)` toward its hard shadow via `animateDpAsState`.
+
+### 3.2 Exact Color Tokens (Shared 1:1 with Future Web App)
+| Token | Light (Crisp Paper) | Beige (Newsprint) | Dark (Matte Ink) |
+|---|---|---|---|
+| `background` | `#FAFAFA` | `#F4EDE0` | `#121212` |
+| `surface` | `#FFFFFF` | `#FBF7EE` | `#1C1C1E` |
+| `surfaceMuted` | `#F0F0F0` | `#E8DEC8` | `#26262A` |
+| `inkPrimary` | `#111111` | `#1C1915` | `#F4F4F2` |
+| `inkSecondary` | `#525252` | `#5C5549` | `#A3A3A3` |
+| `borderInk` | `#111111` | `#231F1A` | `#E5E5E0` |
+| `shadowInk` | `#111111` | `#231F1A` | `#000000` |
+| `splashBlue` | `#1D4ED8` | `#1E40AF` | `#60A5FA` |
+| `splashBlueTint` | `#EFF6FF` | `#E4ECFA` | `#172554` |
+| `splashGreen` | `#15803D` | `#166534` | `#4ADE80` |
+| `splashGreenTint` | `#F0FDF4` | `#E4F4E8` | `#143322` |
+| `splashRed` | `#DC2626` | `#B91C1C` | `#F87171` |
+| `splashRedTint` | `#FEF2F2` | `#F9E4E4` | `#3B1515` |
+
+### 3.3 Typography
+- **Brand / Panel Titles:** Sans-serif `FontWeight.Black` (`-0.5.sp` letter spacing).
+- **Question Body:** Clean sans-serif `15.5.sp`, `lineHeight = 23.5.sp` (comfortable for 100+ word multi-statement UPSC questions).
+- **Metadata / Counters / Stamps:** `FontFamily.Monospace`, `11.sp–12.sp`, `FontWeight.Bold` (e.g., `Q.04/15`, `GS PAPER 1`, `PYQ 2024`).
+
+### 3.4 Theme & Core Components Implementation (`ComicTheme.kt` & `ComicComponents.kt`)
+
+```kotlin
+// core/theme/ThemeMode.kt
+enum class ThemeMode(val label: String) {
+    LIGHT("Light"),
+    BEIGE("Beige"),
+    DARK("Dark")
+}
+
+// core/theme/ComicColors.kt
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
+
+@Immutable
+data class ComicColors(
+    val background: Color,
+    val surface: Color,
+    val surfaceMuted: Color,
+    val inkPrimary: Color,
+    val inkSecondary: Color,
+    val borderInk: Color,
+    val shadowInk: Color,
+    val splashBlue: Color,
+    val splashBlueTint: Color,
+    val splashGreen: Color,
+    val splashGreenTint: Color,
+    val splashRed: Color,
+    val splashRedTint: Color,
+    val isDark: Boolean
+)
+
+val LightComicColors = ComicColors(
+    background = Color(0xFFFAFAFA), surface = Color(0xFFFFFFFF), surfaceMuted = Color(0xFFF0F0F0),
+    inkPrimary = Color(0xFF111111), inkSecondary = Color(0xFF525252),
+    borderInk = Color(0xFF111111), shadowInk = Color(0xFF111111),
+    splashBlue = Color(0xFF1D4ED8), splashBlueTint = Color(0xFFEFF6FF),
+    splashGreen = Color(0xFF15803D), splashGreenTint = Color(0xFFF0FDF4),
+    splashRed = Color(0xFFDC2626), splashRedTint = Color(0xFFFEF2F2),
+    isDark = false
+)
+
+val BeigeComicColors = ComicColors(
+    background = Color(0xFFF4EDE0), surface = Color(0xFFFBF7EE), surfaceMuted = Color(0xFFE8DEC8),
+    inkPrimary = Color(0xFF1C1915), inkSecondary = Color(0xFF5C5549),
+    borderInk = Color(0xFF231F1A), shadowInk = Color(0xFF231F1A),
+    splashBlue = Color(0xFF1E40AF), splashBlueTint = Color(0xFFE4ECFA),
+    splashGreen = Color(0xFF166534), splashGreenTint = Color(0xFFE4F4E8),
+    splashRed = Color(0xFFB91C1C), splashRedTint = Color(0xFFF9E4E4),
+    isDark = false
+)
+
+val DarkComicColors = ComicColors(
+    background = Color(0xFF121212), surface = Color(0xFF1C1C1E), surfaceMuted = Color(0xFF26262A),
+    inkPrimary = Color(0xFFF4F4F2), inkSecondary = Color(0xFFA3A3A3),
+    borderInk = Color(0xFFE5E5E0), shadowInk = Color(0xFF000000),
+    splashBlue = Color(0xFF60A5FA), splashBlueTint = Color(0xFF172554),
+    splashGreen = Color(0xFF4ADE80), splashGreenTint = Color(0xFF143322),
+    splashRed = Color(0xFFF87171), splashRedTint = Color(0xFF3B1515),
+    isDark = true
+)
+
+val LocalComicColors = staticCompositionLocalOf { LightComicColors }
+```
+
+```kotlin
+// ui/components/ComicCard.kt
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun ComicCard(
+    modifier: Modifier = Modifier,
+    containerColor: Color = LocalComicColors.current.surface,
+    borderColor: Color = LocalComicColors.current.borderInk,
+    borderWidth: Dp = 1.5.dp,
+    shadowOffset: Dp = 3.dp,
+    cornerRadius: Dp = 10.dp,
+    onClick: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val colors = LocalComicColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val shift by animateDpAsState(
+        targetValue = if (isPressed && onClick != null) 1.5.dp else 0.dp,
+        label = "comic_press"
+    )
+    val shape = RoundedCornerShape(cornerRadius)
+
+    Box(
+        modifier = modifier
+            .padding(end = shadowOffset, bottom = shadowOffset)
+            .drawBehind {
+                val offsetPx = shadowOffset.toPx()
+                val radiusPx = cornerRadius.toPx()
+                drawRoundRect(
+                    color = colors.shadowInk,
+                    topLeft = Offset(offsetPx, offsetPx),
+                    size = size,
+                    cornerRadius = CornerRadius(radiusPx, radiusPx)
+                )
+            }
+            .offset(x = shift, y = shift)
+            .clip(shape)
+            .background(containerColor)
+            .border(borderWidth, borderColor, shape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = onClick
+                    )
+                } else Modifier
+            )
+    ) {
+        Column(modifier = Modifier.padding(14.dp), content = content)
+    }
+}
+```
+
+### 3.5 Additional Required Reusable Components
+Build these in `ui/components/` using the exact same border & offset-shadow grammar:
+- **`ComicButton`:** Variants `PRIMARY` (filled `inkPrimary`, `background` text), `OUTLINE` (`surface` fill), `BLUE` (`splashBlue` fill, white text), `GREEN` (`splashGreen` fill), `RED` (`splashRed` fill).
+- **`ComicBadge`:** Compact uppercase monospace pill (`10.sp`, `1.dp` border, `6.dp` radius) supporting `MONO`, `BLUE`, `GREEN`, `RED` tones.
+- **`ComicOptionTile`:** Displays option letter box (`[A]`..`[D]`) + option text with 4 states:
+  1. `IDLE`: `surface` bg, `1.5.dp` `borderInk` border, monochrome letter box.
+  2. `SELECTED`: `splashBlueTint` bg, `2.dp` `splashBlue` border, filled `splashBlue` letter box.
+  3. `CORRECT`: `splashGreenTint` bg, `2.dp` `splashGreen` border, filled `splashGreen` `[✓]` box.
+  4. `WRONG`: `splashRedTint` bg, `2.dp` `splashRed` border, filled `splashRed` `[✕]` box.
+
+---
+
+## 4. Navigation Shell & Layout Architecture
+
+### 4.1 Feature Flag (`core/FeatureFlags.kt`)
+```kotlin
+object FeatureFlags {
+    const val GEN_AI_ENABLED: Boolean = false
+}
+```
+
+### 4.2 Persistent Chrome Layout (Identical on Android & Future Mobile Web)
+- **Top Bar (`60.dp` height, `background` fill, `1.5.dp` bottom `borderInk` line):**
+  - **Left:** Bold comic-editorial wordmark (e.g., `INKPREP` + small `splashBlue` square dot) on root tabs; Back arrow + concise screen title on child screens (`TopicList`, `Practice`, `Profile`).
+  - **Top Right (Always visible on root tabs):** Square-rounded (`10.dp`) `38.dp` **Profile Button** with `1.5.dp` `borderInk` border, `2.dp` offset shadow, displaying user initials or a crisp monochrome person icon. Tapping pushes `Route.Profile`.
+- **Bottom Navigation Bar (`68.dp` height, `surface` fill, `1.5.dp` top `borderInk` line):**
+  - Visible on `Explore`, `PYQs`, and `Saved`. Automatically hidden on `PracticeScreen` and `ProfileScreen` to maximize vertical reading area.
+  - **4 Fixed Tabs:**
+
+| Slot | Label | Icon | Active Styling | Behavior |
+|---|---|---|---|---|
+| 1 | `Explore` | `GridView` | `splashBlueTint` bordered pill + `splashBlue` icon/label | Browse Subjects -> Topics |
+| 2 | `PYQs` | `HistoryEdu` | `splashBlueTint` bordered pill + `splashBlue` icon/label | Filter PYQs by Section / Year / Paper |
+| 3 | `Gen AI` | `AutoAwesome` | **INACTIVE when `GEN_AI_ENABLED == false`** (`0.45f` alpha + tiny `SOON` monospace stamp in `splashBlue` top-right of icon) | Does **not** navigate; tapping shows a comicsy Snackbar: `"AI Question Mixer (3-Pattern Generator) unlocks in Phase 2."` Route remains wired behind the flag for zero-refactor activation later. |
+| 4 | `Saved` | `Bookmark` | `splashBlueTint` bordered pill + `splashBlue` icon/label | Bookmarks & Mistakes review bank |
+
+---
+
+## 5. Data Models & Repository Layer
+
+### 5.1 Kotlin Models (`data/model/Models.kt`)
+```kotlin
+data class Question(
+    val id: String = "",
+    val question: String = "",
+    val options: List<String> = emptyList(),
+    val answer: String = "",
+    val answerIndex: Int = -1,
+    val answerLetter: String = "",
+    val explanation: String = "",
+    val subjectSlug: String = "",
+    val subjectName: String = "",
+    val topicSlug: String = "",
+    val topicName: String = "",
+    val section: String = "upsc",
+    val isPyq: Boolean = false,
+    val examYear: Int? = null,
+    val paper: String? = null,
+    val questionFormat: String = "single-correct",
+    val hasExplanation: Boolean = false,
+    val hasImage: Boolean = false,
+    val imageUrl: String? = null,
+    val metaTags: List<String> = emptyList(),
+    val questionIndex: Int = 0,
+    val wordCount: Int = 0,
+    val randBucket: Int = 0
+) {
+    val resolvedAnswerIndex: Int
+        get() = if (answerIndex in options.indices) answerIndex
+        else when (answerLetter.uppercase()) {
+            "A" -> 0; "B" -> 1; "C" -> 2; "D" -> 3; else -> -1
+        }
+}
+
+data class TopicSummary(
+    val topicSlug: String = "",
+    val topicName: String = "",
+    val questionCount: Int = 0,
+    val pyqCount: Int = 0
+)
+
+data class SubjectTaxonomy(
+    val subjectSlug: String = "",
+    val subjectName: String = "",
+    val sections: List<String> = emptyList(),
+    val totalQuestions: Int = 0,
+    val pyqCount: Int = 0,
+    val topicCount: Int = 0,
+    val topics: List<TopicSummary> = emptyList()
+)
+
+data class AppStats(
+    val totalQuestions: Int = 0,
+    val sections: List<String> = listOf("upsc"),
+    val papers: List<String> = emptyList(),
+    val examYears: List<Int> = emptyList()
+)
+
+data class ChunkPage(
+    val questions: List<Question>,
+    val lastQuestionIndex: Int?,
+    val lastExamYear: Int? = null,
+    val hasMore: Boolean
+)
+
+data class ChunkAttempt(
+    val id: String = "",
+    val subjectSlug: String = "",
+    val topicSlug: String = "",
+    val topicName: String = "",
+    val totalQuestions: Int = 0,
+    val correctCount: Int = 0,
+    val wrongCount: Int = 0,
+    val skippedCount: Int = 0,
+    val score: Double = 0.0,
+    val maxScore: Double = 0.0,
+    val timestampMillis: Long = System.currentTimeMillis()
+)
+```
+
+### 5.2 Firestore Pagination Contract (`QuestionRepository.kt`)
+Enable Firestore offline disk persistence (`PersistentCacheSettings`) in `PrepApplication`.
+
+```kotlin
+class QuestionRepository(private val db: FirebaseFirestore) {
+    private var cachedSubjects: List<SubjectTaxonomy>? = null
+
+    suspend fun getAppStats(): AppStats {
+        val snap = db.collection("metadata").document("app_stats").get().await()
+        return snap.toObject(AppStats::class.java) ?: AppStats()
+    }
+
+    suspend fun getSubjects(forceRefresh: Boolean = false): List<SubjectTaxonomy> {
+        if (!forceRefresh && cachedSubjects != null) return cachedSubjects!!
+        val snap = db.collection("taxonomy_subjects").get().await()
+        return snap.toObjects(SubjectTaxonomy::class.java)
+            .sortedBy { it.subjectName }
+            .also { cachedSubjects = it }
+    }
+
+    suspend fun getTopicChunk(
+        subjectSlug: String,
+        topicSlug: String,
+        chunkSize: Int,
+        startAfterQuestionIndex: Int? = null
+    ): ChunkPage {
+        var query = db.collection("questions")
+            .whereEqualTo("subjectSlug", subjectSlug)
+            .whereEqualTo("topicSlug", topicSlug)
+            .orderBy("questionIndex", Query.Direction.ASCENDING)
+
+        if (startAfterQuestionIndex != null) {
+            query = query.startAfter(startAfterQuestionIndex)
+        }
+
+        // Fetch chunkSize + 1 to detect hasMore without an extra count query
+        val docs = query.limit(chunkSize.toLong() + 1).get().await()
+            .toObjects(Question::class.java)
+
+        val hasMore = docs.size > chunkSize
+        val pageItems = if (hasMore) docs.take(chunkSize) else docs
+        return ChunkPage(
+            questions = pageItems,
+            lastQuestionIndex = pageItems.lastOrNull()?.questionIndex,
+            hasMore = hasMore
+        )
+    }
+
+    suspend fun getPyqChunk(
+        section: String,
+        examYear: Int? = null,
+        chunkSize: Int,
+        lastExamYear: Int? = null,
+        lastQuestionIndex: Int? = null
+    ): ChunkPage {
+        var query = db.collection("questions")
+            .whereEqualTo("section", section.lowercase())
+            .whereEqualTo("isPyq", true)
+
+        if (examYear != null) {
+            query = query.whereEqualTo("examYear", examYear)
+                .orderBy("questionIndex", Query.Direction.ASCENDING)
+            if (lastQuestionIndex != null) query = query.startAfter(lastQuestionIndex)
+        } else {
+            query = query.orderBy("examYear", Query.Direction.DESCENDING)
+                .orderBy("questionIndex", Query.Direction.ASCENDING)
+            if (lastExamYear != null && lastQuestionIndex != null) {
+                query = query.startAfter(lastExamYear, lastQuestionIndex)
+            }
+        }
+
+        val docs = query.limit(chunkSize.toLong() + 1).get().await()
+            .toObjects(Question::class.java)
+
+        val hasMore = docs.size > chunkSize
+        val pageItems = if (hasMore) docs.take(chunkSize) else docs
+        return ChunkPage(
+            questions = pageItems,
+            lastQuestionIndex = pageItems.lastOrNull()?.questionIndex,
+            lastExamYear = pageItems.lastOrNull()?.examYear,
+            hasMore = hasMore
+        )
+    }
+}
+```
+
+### 5.3 Preferences (`PreferencesManager.kt` via DataStore)
+Persist:
+- `themeMode: ThemeMode` (default `ThemeMode.LIGHT`)
+- `chunkSize: Int` (`10` or `15`, default `10`)
+- `negativeMarkingEnabled: Boolean` (default `true`: `+2.0` correct, `-0.66` wrong; when off: `+1.0 / 0.0`)
+
+---
+
+## 6. Screen-by-Screen Specifications
+
+### 6.1 Explore Screen (`ExploreScreen.kt`)
+1. **Top Filter & Local Search:**
+   - Horizontal filter chips from `AppStats.sections` (`ALL`, `UPSC`, State PCS slugs).
+   - Monochrome comic search box (`1.5.dp` border) that filters subjects and nested topics **locally in memory** (0 Firestore reads).
+2. **Subject List:**
+   - Each subject renders inside a `ComicCard`: bold `subjectName`, monospace metadata (`14 TOPICS • 420 Qs`), and a subtle Red-tinted `PYQ` badge if `pyqCount > 0`.
+3. **Topic Drilldown (`TopicListScreen`):**
+   - Tapping a subject opens its `topics` list.
+   - Top summary bar shows chunk size selector pill (`10 Qs` / `15 Qs` quick-toggle).
+   - Each topic `ComicCard` shows `topicName`, total count, PYQ count, and launches `PracticeScreen(subjectSlug, topicSlug, topicName)`.
+
+### 6.2 PYQ Screen (`PyqScreen.kt`)
+- Filter strip for **Section** (`UPSC` / State PCS) + **Exam Year** horizontal chips (`All Years`, `2025`, `2024`, `2023`, ...) loaded from `metadata/app_stats`.
+- Prominent `ComicButton(BLUE)` — `"Start PYQ Set (10 Qs)"` / `"(15 Qs)"` launching `PracticeScreen` in PYQ cursor mode.
+
+### 6.3 Practice Screen (`PracticeScreen.kt`) — Core Solver
+1. **Header Bar:**
+   - Back arrow (prompts discard confirmation if answers are marked and unsubmitted), ellipsized `topicName`, monospace counter (`Q.03 / 15`), and top-right **`Submit`** button.
+   - Crisp bordered monochrome progress bar with `splashBlue` fill.
+   - Compact toggle chip: **`Test Mode`** (default: mark all, evaluate together) vs **`Instant`** (reveal Green/Red + explanation right after tapping an option).
+2. **Horizontal Question Palette Strip (`1..15`):**
+   - Small bordered square tiles (`32.dp`):
+     - Unanswered: `surface`
+     - Answered: `splashBlueTint` + `splashBlue` border
+     - Flagged for Review: `borderInk` + small `splashRed` corner dot
+     - Post-Evaluation: `splashGreenTint` (correct), `splashRedTint` (wrong), `surfaceMuted` (skipped).
+3. **Question Panel (`ComicCard`):**
+   - Badge row: `paper` (`GS PAPER 1`), `questionFormat` (`STATEMENT-BASED`), and if `isPyq == true` a Red badge `PYQ ${examYear}`.
+   - **UPSC Multi-Statement Formatter:** Split `question` by `\n` (ignoring blank lines). Lines starting with `1.`, `2.`, `3.`, `4.` render slightly indented (`8.dp`) with `6.dp` vertical spacing so complex UPSC statement questions read effortlessly.
+   - If `hasImage && !imageUrl.isNullOrBlank()`, show Coil image inside a bordered frame.
+4. **Options List:**
+   - Render `options` (`A`, `B`, `C`, `D`) using `ComicOptionTile`. Tapping an already-selected option in Test Mode clears the selection (allowing deliberate UPSC skips).
+5. **Bottom Action Strip:**
+   - Icon toggles: **Bookmark** (writes to `users/{uid}/bookmarks/{id}`) and **Mark for Review**.
+   - Navigation buttons: `Prev` (`OUTLINE`) and `Next` (`PRIMARY`) — swaps to **`Evaluate Set`** (`BLUE`) on the final question.
+
+### 6.4 Evaluation Scorecard & Review (`EvaluationSummaryView.kt`)
+Triggered when tapping **`Evaluate Set`** (0 extra Firestore reads — scored 100% in memory):
+1. **Scorecard Panel (`ComicCard`):**
+   - Big bold score readout (e.g., `16.68 / 30.00` when negative marking is ON, or `9 / 15` when OFF).
+   - Comic stamp badge based on accuracy:
+     - `>= 75%`: `SOLID!` (`GREEN`)
+     - `45%–74%`: `KEEP GOING` (`BLUE`)
+     - `< 45%`: `REVIEW TIME` (`RED`)
+   - 3 inline stat chips: `X CORRECT` (Green), `Y WRONG` (Red), `Z SKIPPED` (Monochrome).
+   - Writes 1 `ChunkAttempt` document to `users/{uid}/attempts` and auto-logs wrong question IDs to `users/{uid}/bookmarks` with `type = "mistake"`.
+2. **Question-by-Question Review:**
+   - Filter pills: `All` | `Wrong` | `Skipped` | `Correct`.
+   - Expanding or tapping any question shows the user's chosen option (Red if wrong), the correct option (Green), and the full `explanation` inside a bordered panel with a monospace `EXPLANATION` header.
+3. **Pagination Continuation CTA:**
+   - If `chunkPage.hasMore == true`, render a full-width `ComicButton(PRIMARY)`: **`Load Next 10 Questions →`** (or `15`) passing `lastQuestionIndex` to `getTopicChunk()` / `getPyqChunk()`.
+
+### 6.5 Saved Screen (`SavedScreen.kt`)
+- Two comic segmented tabs: **`Bookmarks`** | **`Mistakes`**.
+- Displays saved question previews with subject/topic badges, tap-to-inspect full answer & explanation, remove action, and a **`Practice Mistakes`** button that feeds up to 10–15 mistake questions directly into `PracticeScreen`.
+
+### 6.6 Profile Screen (`ProfileScreen.kt` — Opened from Top-Right Button)
+1. **Account Card:** Shows signed-in user info (or `Guest Mode` badge — app signs in anonymously automatically on first launch so practice works with zero login wall) + `Sign in with Google` / `Sign Out` button.
+2. **3-Theme Switcher Card:**
+   - 3 side-by-side visual mini-card previews (`Light`, `Beige`, `Dark`) showing their actual paper color, ink border, and mini splash dot. Active theme gets a `2.dp` `splashBlue` border + checkmark badge. Switches app theme immediately and persists to DataStore.
+3. **Practice Settings Card:**
+   - **Questions per Set:** Segmented comic toggle `10` | `15`.
+   - **UPSC Negative Marking (`+2 / -0.66`):** Toggle switch.
+4. **Recent Attempts Card:**
+   - Displays total questions solved, overall accuracy %, and last 10 `ChunkAttempt` entries from `users/{uid}/attempts`.
+
+---
+
+## 7. Phase 2 Contract (Do Not Implement Yet — Keep Compatible)
+
+1. **Web App Parity (Next.js + Tailwind on Vercel):**
+   - Shares the exact same Firebase project and collections.
+   - Maps the Section 3.2 color table directly to CSS custom properties (`data-theme="light" | "beige" | "dark"`).
+   - Below `768px` viewport width, renders the identical `60px` Top Bar (Profile top-right) and `68px` 4-slot Bottom Navigation Bar so mobile web matches Android pixel-for-pixel.
+2. **Gen AI Tab Activation (Future Vercel `/api/remix` + Gemini API):**
+   - Flipping `FeatureFlags.GEN_AI_ENABLED = true` unlocks Tab 3.
+   - Client sends `POST /api/remix` with `{ "topics": string[], "count": 10 | 15, "patterns": ["problem_mcq", "match_following", "single_correct"] }`.
+   - Vercel backend parses topics -> samples 20 seed docs from Firestore `questions` using `metaTags` + `randBucket` -> calls Gemini API with strict JSON schema -> returns normalized `Question` items (plus optional `matchPairs`) that plug directly into the existing `PracticeScreen` and `EvaluationSummaryView`.
+
+---
+
+## 8. Build Verification Checklist for AI Studio
+- [ ] `google-services.json` plugin configured cleanly in `build.gradle.kts`.
+- [ ] All 3 themes (`Light`, `Beige`, `Dark`) switch dynamically without restarting `MainActivity`, including system status bar icon contrast (`isAppearanceLightStatusBars = !colors.isDark`).
+- [ ] Bottom bar has exactly 4 items (`Explore`, `PYQs`, `Gen AI` [inactive + `SOON` badge], `Saved`); Profile icon is top-right of the Top Bar.
+- [ ] Multi-line UPSC statement questions split cleanly on `\n` with clear visual spacing.
+- [ ] Chunk pagination fetches strictly `10` or `15` questions at a time using `startAfter` cursors, and evaluation runs completely client-side with zero extra question reads.
+- [ ] No placeholder `TODO` bodies — every screen, ViewModel, and repository method is fully implemented and compiles cleanly.

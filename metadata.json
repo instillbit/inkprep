@@ -1,0 +1,6 @@
+{
+  "name": "PaperPrep",
+  "description": "Flat paper-like UPSC & State PCS MCQ practice app with cursor pagination, PYQ mode, local evaluation, bookmarks, and 3 paper themes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

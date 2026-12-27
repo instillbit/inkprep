@@ -1,0 +1,153 @@
+{
+  "entities": {
+    "Question": {
+      "title": "Question",
+      "description": "Read-only cleaned MCQ document uploaded externally via upload_questions.js.",
+      "type": "object",
+      "properties": {
+        "question": { "type": "string", "description": "MCQ prompt text (multi-line UPSC statements split on newline)." },
+        "options": { "type": "array", "description": "Choice strings (typically 4 options A-D)." },
+        "answer": { "type": "string", "description": "Answer text." },
+        "answerIndex": { "type": "integer", "description": "Zero-based index of the correct option." },
+        "answerLetter": { "type": "string", "description": "Correct option letter A-D." },
+        "explanation": { "type": "string", "description": "Detailed answer explanation." },
+        "subjectSlug": { "type": "string", "description": "Normalized subject slug." },
+        "subjectName": { "type": "string", "description": "Human-readable subject name." },
+        "topicSlug": { "type": "string", "description": "Normalized topic slug." },
+        "topicName": { "type": "string", "description": "Human-readable topic name." },
+        "section": { "type": "string", "description": "Lowercase exam section slug (e.g., upsc)." },
+        "isPyq": { "type": "boolean", "description": "Whether this item is a previous year question." },
+        "examYear": { "type": "integer", "description": "Exam year when isPyq is true." },
+        "paper": { "type": "string", "description": "Paper label such as GS Paper 1." },
+        "questionFormat": { "type": "string", "description": "Question format label." },
+        "hasExplanation": { "type": "boolean", "description": "Whether explanation text is present." },
+        "hasImage": { "type": "boolean", "description": "Whether an image URL is attached." },
+        "imageUrl": { "type": "string", "description": "Optional image URL." },
+        "metaTags": { "type": "array", "description": "Up to 12 searchable metadata tags." },
+        "questionIndex": { "type": "integer", "description": "Deterministic pagination order index." },
+        "wordCount": { "type": "integer", "description": "Prompt word count." },
+        "randBucket": { "type": "integer", "description": "Random sampling bucket 0-999." }
+      },
+      "required": ["question", "options", "subjectSlug", "topicSlug", "questionIndex"]
+    },
+    "SubjectTaxonomy": {
+      "title": "SubjectTaxonomy",
+      "description": "Pre-aggregated subject document holding nested topic summaries and counts.",
+      "type": "object",
+      "properties": {
+        "subjectSlug": { "type": "string", "description": "Unique subject slug." },
+        "subjectName": { "type": "string", "description": "Subject display name." },
+        "sections": { "type": "array", "description": "Exam sections containing this subject." },
+        "totalQuestions": { "type": "integer", "description": "Total MCQ count." },
+        "pyqCount": { "type": "integer", "description": "Total PYQ count." },
+        "topicCount": { "type": "integer", "description": "Number of nested topics." },
+        "topics": { "type": "array", "description": "List of TopicSummary maps." }
+      },
+      "required": ["subjectSlug", "subjectName", "totalQuestions", "topics"]
+    },
+    "AppStats": {
+      "title": "AppStats",
+      "description": "Global metadata stats powering filter chips.",
+      "type": "object",
+      "properties": {
+        "totalQuestions": { "type": "integer", "description": "Total uploaded questions." },
+        "sections": { "type": "array", "description": "Available exam section slugs." },
+        "papers": { "type": "array", "description": "Available paper names." },
+        "examYears": { "type": "array", "description": "Available PYQ years sorted descending." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last upload server timestamp." }
+      }
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Owner-isolated profile metadata for a signed-in aspirant.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "displayName": { "type": "string", "description": "Display name." },
+        "email": { "type": "string", "description": "Optional email address." },
+        "photoUrl": { "type": "string", "description": "Optional avatar URL." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Update server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "ChunkAttempt": {
+      "title": "ChunkAttempt",
+      "description": "Immutable evaluation scorecard for a completed 10 or 15 question practice set.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "subjectSlug": { "type": "string", "description": "Subject slug or pyq/mistakes." },
+        "topicSlug": { "type": "string", "description": "Topic slug." },
+        "topicName": { "type": "string", "description": "Display name of the practiced set." },
+        "totalQuestions": { "type": "integer", "description": "Total questions in chunk." },
+        "correctCount": { "type": "integer", "description": "Correctly answered count." },
+        "wrongCount": { "type": "integer", "description": "Incorrectly answered count." },
+        "skippedCount": { "type": "integer", "description": "Skipped count." },
+        "score": { "type": "number", "description": "Computed net score." },
+        "maxScore": { "type": "number", "description": "Maximum possible score." },
+        "pyqSet": { "type": "boolean", "description": "Whether this attempt was a PYQ set." },
+        "negativeMarking": { "type": "boolean", "description": "Whether UPSC negative marking was enabled." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Submission server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "subjectSlug", "topicSlug", "topicName", "totalQuestions", "correctCount", "wrongCount", "skippedCount", "score", "maxScore", "createdAt"]
+    },
+    "SavedEntry": {
+      "title": "SavedEntry",
+      "description": "Bookmarked or missed question snapshot saved under users/{uid}/bookmarks.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "questionId": { "type": "string", "description": "Source question document ID." },
+        "type": { "type": "string", "enum": ["bookmark", "mistake"], "description": "Saved category." },
+        "question": { "type": "string", "description": "Question text snapshot." },
+        "options": { "type": "array", "description": "Answer option strings." },
+        "answer": { "type": "string", "description": "Answer string." },
+        "answerIndex": { "type": "integer", "description": "Zero-based correct index." },
+        "answerLetter": { "type": "string", "description": "Correct option letter." },
+        "explanation": { "type": "string", "description": "Explanation snapshot." },
+        "subjectSlug": { "type": "string", "description": "Subject slug." },
+        "subjectName": { "type": "string", "description": "Subject display name." },
+        "topicSlug": { "type": "string", "description": "Topic slug." },
+        "topicName": { "type": "string", "description": "Topic display name." },
+        "section": { "type": "string", "description": "Exam section." },
+        "pyq": { "type": "boolean", "description": "Whether this question is a PYQ." },
+        "examYear": { "type": "integer", "description": "Exam year if PYQ." },
+        "paper": { "type": "string", "description": "Optional paper label." },
+        "questionFormat": { "type": "string", "description": "Question format label." },
+        "hasExplanation": { "type": "boolean", "description": "Whether explanation exists." },
+        "hasImage": { "type": "boolean", "description": "Whether image URL exists." },
+        "imageUrl": { "type": "string", "description": "Optional image URL." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Update server timestamp." }
+      },
+      "required": ["userId", "questionId", "type", "question", "options", "answerIndex", "subjectSlug", "subjectName", "topicSlug", "topicName", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/questions/{questionId}": {
+      "schema": { "$ref": "Question" },
+      "description": "Read-only MCQ bank queried with cursor pagination."
+    },
+    "/taxonomy_subjects/{subjectSlug}": {
+      "schema": { "$ref": "SubjectTaxonomy" },
+      "description": "Pre-aggregated subject and topic taxonomy."
+    },
+    "/metadata/{docId}": {
+      "schema": { "$ref": "AppStats" },
+      "description": "App stats document (app_stats)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Owner-isolated user profile document."
+    },
+    "/users/{userId}/attempts/{attemptId}": {
+      "schema": { "$ref": "ChunkAttempt" },
+      "description": "Immutable evaluation scorecards per user."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "SavedEntry" },
+      "description": "Bookmarked and missed question snapshots per user."
+    }
+  }
+}

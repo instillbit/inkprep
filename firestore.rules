@@ -1,0 +1,174 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable zero-trust primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isPastOrNow(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // Validation helpers
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500));
+    }
+
+    function isValidAttempt(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.subjectSlug is string && data.subjectSlug.size() >= 1 && data.subjectSlug.size() <= 128 &&
+             data.topicSlug is string && data.topicSlug.size() >= 1 && data.topicSlug.size() <= 128 &&
+             data.topicName is string && data.topicName.size() >= 1 && data.topicName.size() <= 160 &&
+             data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 50 &&
+             data.correctCount is int && data.correctCount >= 0 && data.correctCount <= data.totalQuestions &&
+             data.wrongCount is int && data.wrongCount >= 0 && data.wrongCount <= data.totalQuestions &&
+             data.skippedCount is int && data.skippedCount >= 0 && data.skippedCount <= data.totalQuestions &&
+             (data.score is int || data.score is float) && data.score >= -100 && data.score <= 200 &&
+             (data.maxScore is int || data.maxScore is float) && data.maxScore >= 0 && data.maxScore <= 200 &&
+             (!('pyqSet' in data) || data.pyqSet is bool) &&
+             (!('negativeMarking' in data) || data.negativeMarking is bool);
+    }
+
+    function isValidSavedEntry(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.questionId is string && data.questionId.size() >= 1 && data.questionId.size() <= 256 &&
+             data.type is string && (data.type == 'bookmark' || data.type == 'mistake') &&
+             data.question is string && data.question.size() >= 1 && data.question.size() <= 8000 &&
+             data.options is list && data.options.size() <= 8 &&
+             (data.options.size() == 0 || data.options[0] is string) &&
+             data.answerIndex is int && data.answerIndex >= -1 && data.answerIndex <= 7 &&
+             data.subjectSlug is string && data.subjectSlug.size() <= 128 &&
+             data.subjectName is string && data.subjectName.size() <= 160 &&
+             data.topicSlug is string && data.topicSlug.size() <= 128 &&
+             data.topicName is string && data.topicName.size() <= 160 &&
+             (!('answer' in data) || (data.answer is string && data.answer.size() <= 1000)) &&
+             (!('answerLetter' in data) || (data.answerLetter is string && data.answerLetter.size() <= 4)) &&
+             (!('explanation' in data) || (data.explanation is string && data.explanation.size() <= 12000)) &&
+             (!('section' in data) || (data.section is string && data.section.size() <= 64)) &&
+             (!('pyq' in data) || data.pyq is bool) &&
+             (!('examYear' in data) || (data.examYear is int && data.examYear >= 1950 && data.examYear <= 2100)) &&
+             (!('paper' in data) || (data.paper is string && data.paper.size() <= 100)) &&
+             (!('questionFormat' in data) || (data.questionFormat is string && data.questionFormat.size() <= 80)) &&
+             (!('hasExplanation' in data) || data.hasExplanation is bool) &&
+             (!('hasImage' in data) || data.hasImage is bool) &&
+             (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 1000));
+    }
+
+    // Read-only exam catalog collections (populated externally via Admin SDK upload script)
+    match /questions/{questionId} {
+      allow get: if isSignedIn() && isValidId(questionId);
+      allow list: if isSignedIn();
+      allow write: if false;
+    }
+
+    match /taxonomy_subjects/{subjectSlug} {
+      allow get: if isSignedIn() && isValidId(subjectSlug);
+      allow list: if isSignedIn();
+      allow write: if false;
+    }
+
+    match /metadata/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // Owner-isolated user profiles
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'createdAt', 'updatedAt']) &&
+                       isPastOrNow(incoming().createdAt) &&
+                       isPastOrNow(incoming().updatedAt) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidUserProfile(incoming()) &&
+                       isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isPastOrNow(incoming().updatedAt) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Immutable attempt scorecards
+      match /attempts/{attemptId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(attemptId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(attemptId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'subjectSlug', 'topicSlug', 'topicName', 'totalQuestions', 'correctCount', 'wrongCount', 'skippedCount', 'score', 'maxScore', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'subjectSlug', 'topicSlug', 'topicName', 'totalQuestions', 'correctCount', 'wrongCount', 'skippedCount', 'score', 'maxScore', 'pyqSet', 'negativeMarking', 'createdAt']) &&
+                         isPastOrNow(incoming().createdAt) &&
+                         isValidAttempt(incoming());
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(attemptId);
+      }
+
+      // Saved bookmarks and auto-logged mistakes
+      match /bookmarks/{bookmarkId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(bookmarkId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(bookmarkId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'questionId', 'type', 'question', 'options', 'answerIndex', 'subjectSlug', 'subjectName', 'topicSlug', 'topicName', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'questionId', 'type', 'question', 'options', 'answer', 'answerIndex', 'answerLetter', 'explanation', 'subjectSlug', 'subjectName', 'topicSlug', 'topicName', 'section', 'pyq', 'examYear', 'paper', 'questionFormat', 'hasExplanation', 'hasImage', 'imageUrl', 'createdAt', 'updatedAt']) &&
+                         isPastOrNow(incoming().createdAt) &&
+                         isPastOrNow(incoming().updatedAt) &&
+                         isValidSavedEntry(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidSavedEntry(incoming()) &&
+                         isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(bookmarkId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().questionId == existing().questionId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isPastOrNow(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['type', 'question', 'options', 'answer', 'answerIndex', 'answerLetter', 'explanation', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(bookmarkId);
+      }
+    }
+  }
+}
